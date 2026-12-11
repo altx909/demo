@@ -125,36 +125,25 @@ function formatForVoice(listings) {
     // deterministic (non-LLM) booking gate — see VIEWING BOOKING in the prompt.
     const bookingReady = isSpecificAddress(r.viewingAddress) || isSpecificAddress(r.streetAddress);
     const available = !r.availableDate || r.availableDate <= today ? 'Now' : r.availableDate;
-    const description = clip(r.fullDescriptionText || r.shortDescription, 450);
+    const description = clip(stripEmoji(r.shortDescription || r.fullDescriptionText), 100);
+
+    // ponytail: kept compact on purpose. A ~15 KB payload (Dec 10 deploy)
+    // made the GHL agent stop reading the inventory and invent listings;
+    // the ~8 KB version worked. Stay well under 8 KB total.
+    const extras = [
+      r.securityDeposit && r.securityDeposit !== r.monthlyRent ? `deposit $${r.securityDeposit}` : null,
+      r.laundry ? `${r.laundry.toLowerCase()} laundry` : null,
+      r.parking ? `parking: ${r.parking.toLowerCase()}` : null,
+      (r.utilitiesIncluded || []).length ? `includes ${r.utilitiesIncluded.join(', ').toLowerCase()}` : null,
+      r.furnished ? 'furnished' : null
+    ].filter(Boolean).join('; ');
 
     const lines = [
-      `PROPERTY ${i + 1}:`,
-      `ID: ${r._id}`,
-      `Address: ${address}`,
-      `Neighbourhood: ${neighbourhood}`,
-      `Type: ${r.propertyType || 'Not specified'}${r.furnished ? ' (furnished)' : ''}`,
-      `Rent: $${r.monthlyRent || 0}/month`,
-      `Bedrooms: ${r.bedrooms ?? 'N/A'}`,
-      `Bathrooms: ${r.bathrooms ?? 'N/A'}`,
-      r.sqft ? `Size: ${r.sqft} sq ft` : null,
-      `Available: ${available}`,
-      `Pets: ${petsText(r.pets, r.petsNote)}`,
-      r.petDeposit ? `Pet deposit: $${r.petDeposit}` : null,
-      r.securityDeposit ? `Security deposit: $${r.securityDeposit}` : null,
-      list('Lease', r.leaseLengthOptions),
-      list('Utilities included', r.utilitiesIncluded),
-      list('Tenant pays', r.utilitiesTenantPaid),
-      r.parking ? `Parking: ${r.parking}${r.parkingStalls ? ` (${r.parkingStalls} stall${r.parkingStalls > 1 ? 's' : ''})` : ''}` : null,
-      r.laundry ? `Laundry: ${r.laundry}` : null,
-      r.airConditioning ? 'Air conditioning: Yes' : null,
-      r.smokingAllowed === false ? 'Smoking: Not allowed' : null,
-      list('Highlights', r.highlights),
-      list('In-suite', r.inSuiteAmenities),
-      list('Building', r.buildingAmenities),
-      list('Promotion', (r.promotions || []).map((p) => p.headline)),
-      `Booking ready: ${bookingReady ? 'YES' : 'NO'}`,
-      `Listing URL: https://meetkrishna.com/rent/property/${r.slug}/`,
-      `Description: ${description || 'N/A'}`
+      `PROPERTY ${i + 1}: ${r.bedrooms ?? '?'} bed / ${r.bathrooms ?? '?'} bath, $${r.monthlyRent || 0}/month`,
+      `Address: ${address} | Neighbourhood: ${neighbourhood}${r.propertyType ? ` | Type: ${r.propertyType}` : ''}`,
+      `Available: ${available} | Pets: ${petsText(r.pets, r.petsNote)} | Booking ready: ${bookingReady ? 'YES' : 'NO'}`,
+      extras ? `Details: ${extras}` : null,
+      `About: ${description || 'N/A'}`
     ];
     return lines.filter(Boolean).join('\n');
   });
@@ -162,9 +151,8 @@ function formatForVoice(listings) {
   return 'CURRENT AVAILABLE RENTALS (sorted by bedrooms, then rent):\n\n' + blocks.join('\n\n');
 }
 
-function list(label, arr) {
-  const items = (arr || []).filter(Boolean);
-  return items.length ? `${label}: ${items.join(', ')}` : null;
+function stripEmoji(text) {
+  return String(text || '').replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '').replace(/[•✓]/g, ',');
 }
 
 function clip(text, max) {
