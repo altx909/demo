@@ -26,17 +26,37 @@ const RENTAL_FIELDS = `
   title,
   unitNumber,
   streetAddress,
+  viewingAddress,
   neighbourhood,
   neighbourhoodCustom,
+  propertyType,
   bedrooms,
   bathrooms,
+  sqft,
   monthlyRent,
+  securityDeposit,
+  petDeposit,
+  leaseLengthOptions,
   shortDescription,
+  "fullDescriptionText": pt::text(fullDescription),
+  highlights,
+  inSuiteAmenities,
+  buildingAmenities,
+  utilitiesIncluded,
+  utilitiesTenantPaid,
   pets,
   petsNote,
+  parking,
+  parkingStalls,
+  laundry,
+  furnished,
+  airConditioning,
+  smokingAllowed,
+  promotions,
   availableDate,
   status
 `;
+// viewingAddress is internal: only used to compute Booking ready, never output.
 
 export async function onRequestPost({ env }) {
   if (!env.SANITY_PROJECT_ID || !env.SANITY_DATASET) {
@@ -62,13 +82,20 @@ export async function onRequestPost({ env }) {
 // schemas/rental.ts's looksLikeExactAddress(). Keep both in sync.
 // (was missing from this file — formatForVoice() called it as if it
 // were defined below, which would throw ReferenceError at runtime.)
+// Voice-only tightening: a house number of 0 ("0 Klassen Crescent") is a
+// placeholder, and slug-style text ("245 Ashworth-Crescent-Stonebridge-
+// townhouse") isn't a postal address — neither is safe to book a viewing at.
+// ponytail: website endpoints keep the looser check; align them if Krishna
+// wants the site's booking buttons to follow the same rule.
 function isSpecificAddress(value) {
   if (!value) return false;
-  return /\d+\s+\S/.test(String(value).trim());
+  const v = String(value).trim();
+  if (!/(^|\s|—)[1-9]\d*[A-Za-z]?\s+\S/.test(v)) return false;
+  return !/\w-\w+-\w+-\w/.test(v);
 }
 
 async function fetchListings(env) {
-  const query = `*[_type == "rental" && status == "available"] | order(featured desc, _createdAt desc) { ${RENTAL_FIELDS} }`;
+  const query = `*[_type == "rental" && status == "available"] | order(bedrooms asc, monthlyRent asc) { ${RENTAL_FIELDS} }`;
   const url = `https://${env.SANITY_PROJECT_ID}.api.sanity.io/${SANITY_API_VERSION}/data/query/${env.SANITY_DATASET}?query=${encodeURIComponent(query)}&perspective=published`;
   const headers = {};
   if (env.SANITY_API_TOKEN) headers['Authorization'] = `Bearer ${env.SANITY_API_TOKEN}`;
@@ -87,6 +114,7 @@ async function fetchListings(env) {
 // leak here regardless of downstream changes.
 function formatForVoice(listings) {
   if (listings.length === 0) return 'No rentals are currently available.';
+  const today = new Date().toISOString().slice(0, 10);
 
   const blocks = listings.map((r, i) => {
     const parts = [r.unitNumber, r.streetAddress].filter(Boolean);
@@ -94,36 +122,60 @@ function formatForVoice(listings) {
     const neighbourhood = (r.neighbourhood === 'Custom' && r.neighbourhoodCustom)
       ? r.neighbourhoodCustom
       : (r.neighbourhood || 'Not specified');
-    // deterministic (non-LLM) address-quality signal, computed once here so
-    // the model doesn't have to judge for itself whether an address is
-    // real — see ABSOLUTE PROPERTY-FACT RULE / VIEWING BOOKING in the
-    // agent prompt, which this reinforces rather than replaces.
-    const exactAddressAvailable = isSpecificAddress(r.viewingAddress) || isSpecificAddress(r.streetAddress);
-    const pets = petsText(r.pets, r.petsNote);
+    // deterministic (non-LLM) booking gate — see VIEWING BOOKING in the prompt.
+    const bookingReady = isSpecificAddress(r.viewingAddress) || isSpecificAddress(r.streetAddress);
+    const available = !r.availableDate || r.availableDate <= today ? 'Now' : r.availableDate;
+    const description = clip(r.fullDescriptionText || r.shortDescription, 450);
+
     const lines = [
       `PROPERTY ${i + 1}:`,
       `ID: ${r._id}`,
       `Address: ${address}`,
-      `Public location: ${address}`,
-      `Exact address available: ${exactAddressAvailable ? 'YES' : 'NO'}`,
       `Neighbourhood: ${neighbourhood}`,
-      `Booking ready: ${exactAddressAvailable ? 'YES' : 'NO'}`,
+      `Type: ${r.propertyType || 'Not specified'}${r.furnished ? ' (furnished)' : ''}`,
       `Rent: $${r.monthlyRent || 0}/month`,
       `Bedrooms: ${r.bedrooms ?? 'N/A'}`,
       `Bathrooms: ${r.bathrooms ?? 'N/A'}`,
-      `Pets: ${pets}`,
-      `Available date: ${r.availableDate || 'Now'}`,
-      `Description: ${r.shortDescription || 'N/A'}`
+      r.sqft ? `Size: ${r.sqft} sq ft` : null,
+      `Available: ${available}`,
+      `Pets: ${petsText(r.pets, r.petsNote)}`,
+      r.petDeposit ? `Pet deposit: $${r.petDeposit}` : null,
+      r.securityDeposit ? `Security deposit: $${r.securityDeposit}` : null,
+      list('Lease', r.leaseLengthOptions),
+      list('Utilities included', r.utilitiesIncluded),
+      list('Tenant pays', r.utilitiesTenantPaid),
+      r.parking ? `Parking: ${r.parking}${r.parkingStalls ? ` (${r.parkingStalls} stall${r.parkingStalls > 1 ? 's' : ''})` : ''}` : null,
+      r.laundry ? `Laundry: ${r.laundry}` : null,
+      r.airConditioning ? 'Air conditioning: Yes' : null,
+      r.smokingAllowed === false ? 'Smoking: Not allowed' : null,
+      list('Highlights', r.highlights),
+      list('In-suite', r.inSuiteAmenities),
+      list('Building', r.buildingAmenities),
+      list('Promotion', (r.promotions || []).map((p) => p.headline)),
+      `Booking ready: ${bookingReady ? 'YES' : 'NO'}`,
+      `Listing URL: https://meetkrishna.com/rent/property/${r.slug}/`,
+      `Description: ${description || 'N/A'}`
     ];
-    return lines.join('\n');
+    return lines.filter(Boolean).join('\n');
   });
 
-  return 'CURRENT AVAILABLE RENTALS:\n\n' + blocks.join('\n\n');
+  return 'CURRENT AVAILABLE RENTALS (sorted by bedrooms, then rent):\n\n' + blocks.join('\n\n');
+}
+
+function list(label, arr) {
+  const items = (arr || []).filter(Boolean);
+  return items.length ? `${label}: ${items.join(', ')}` : null;
+}
+
+function clip(text, max) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? t.slice(0, max).replace(/\s+\S*$/, '') + '…' : t;
 }
 
 function petsText(pets, note) {
   const base = pets === 'all' ? 'All pets allowed'
     : pets === 'cats' ? 'Cats allowed, no dogs'
+    : pets === 'small-dogs' ? 'Small dogs allowed'
     : 'No pets';
   return note ? `${base} (${note})` : base;
 }
